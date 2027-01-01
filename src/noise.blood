@@ -1,0 +1,65 @@
+namespace remains.noise
+
+@overflow(wrap)
+pub fn hash(x: i32, y: i32, seed: u32) -> u32 {
+    let k: u32 = x.to_u32() * 0x9e3779b1 ^ y.to_u32() * 0x85ebca77 ^ seed * 0xc2b2ae3d
+    k = (k ^ (k >> 15)) * 0x2c1b3c6d
+    k = (k ^ (k >> 12)) * 0x297a2d39
+    k ^ (k >> 15)
+}
+
+/// A hash as a number in 0..1.
+pub fn unit(x: i32, y: i32, seed: u32) -> f32 {
+    (hash(x, y, seed) >> 8).to_f32() * 0.000000059604645
+}
+
+/// Smooth value noise in -1..1.
+pub fn value(x: f32, y: f32, seed: u32) -> f32 {
+    let xf = std.f32.floor(x)
+    let yf = std.f32.floor(y)
+    let xi = xf.to_i32()
+    let yi = yf.to_i32()
+    let u = x - xf
+    let v = y - yf
+    let su = u * u * (3.0 - 2.0 * u)
+    let sv = v * v * (3.0 - 2.0 * v)
+    let a = unit(xi, yi, seed)
+    let b = unit(xi + 1, yi, seed)
+    let c = unit(xi, yi + 1, seed)
+    let d = unit(xi + 1, yi + 1, seed)
+    let top = a + (b - a) * su
+    let low = c + (d - c) * su
+    (top + (low - top) * sv) * 2.0 - 1.0
+}
+
+/// Four octaves of value noise, roughly -1..1.
+pub fn fbm(x: f32, y: f32, seed: u32) -> f32 {
+    let sum: f32 = 0.0
+    let amp: f32 = 0.55
+    let px = x
+    let py = y
+    for i in 0..4u32 {
+        sum += amp * value(px, py, seed + i * 101)
+        px = px * 2.03 + 17.1
+        py = py * 2.03 + 9.7
+        amp *= 0.5
+    }
+    sum
+}
+
+/// A small deterministic stream of random numbers.
+@derive(Copy)
+pub struct Dice {
+    pub seed: u32
+    pub at: i32 = 0
+}
+
+pub fn Dice.next(mut d: Dice) -> f32 {
+    d.at += 1
+    unit(d.at, 7919, d.seed)
+}
+
+pub fn Dice.between(mut d: Dice, lo: f32, hi: f32) -> f32 {
+    let r = d.next()
+    lo + (hi - lo) * r
+}

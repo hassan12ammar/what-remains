@@ -1,0 +1,621 @@
+namespace remains.clay
+
+const THICK: f32 = 46.0
+const STEP: f32 = 10.0
+const SNAP_EVERY: f32 = 500.0
+
+/// What happens to the tablet after it is written.
+@derive(Copy, Eq)
+pub enum Fate {
+    Forgotten
+    Burned
+    Drowned
+}
+
+pub fn Fate.of(n: u32) -> Fate {
+    match n {
+        1 => .Burned,
+        2 => .Drowned,
+        _ => .Forgotten,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum What {
+    Flake
+    Scratch
+    Fire
+    Flood
+    Buried
+    Cracked
+    Shattered
+}
+
+@derive(Copy)
+pub struct Event {
+    pub year: f32
+    pub what: What
+    x: f32 = 0.0
+    y: f32 = 0.0
+    r: f32 = 0.0
+    depth: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Cell {
+    pub sign: u8
+    pub ch: u32
+    pub row: u32
+    pub col: u32
+}
+
+/// Where the writing sits, in pixels.
+@derive(Copy)
+pub struct Grid {
+    pub cols: u32
+    pub rows: u32
+    pub size: f32
+    pub cw: f32
+    pub ch: f32
+    pub x0: f32
+    pub y0: f32
+}
+
+@derive(Copy)
+struct Shard {
+    cx: f32
+    cy: f32
+    group: u8
+    lost: bool
+    dx: f32
+    dy: f32
+    rot: f32
+}
+
+struct Snap {
+    year: f32
+    z: Vec<f32>
+    dirt: Vec<f32>
+}
+
+pub struct Tablet {
+    pub w: u64
+    pub h: u64
+    pub seed: u32
+    pub fate: Fate
+    pub script: remains.signs.Script
+    pub year: f32
+    pub grid: Grid
+    pub cells: Vec<Cell>
+    pub events: Vec<Event>
+    pub pressed: u64
+    /// The surface now.
+    pub z: Vec<f32>
+    /// Soil that has settled into the hollows.
+    pub dirt: Vec<f32>
+    /// 1 where there is clay, 0 on the table.
+    pub mask: Vec<f32>
+    pub shard: Vec<u8>
+    blank: Vec<f32>
+    rate: Vec<f32>
+    grain: Vec<f32>
+    edge: Vec<f32>
+    group_edge: Vec<f32>
+    pub shards: Vec<Shard>
+    tmp: Vec<f32>
+    snaps: Vec<Snap>
+    pub skipped: u32
+}
+
+/// How far (x, y) lies inside a rounded rectangle; negative outside.
+fn inside(x: f32, y: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = (x - cx).abs() - hw + r
+    let qy = (y - cy).abs() - hh + r
+    let ox = std.f32.max(qx, 0.0)
+    let oy = std.f32.max(qy, 0.0)
+    r - (ox * ox + oy * oy).sqrt() - std.f32.min(std.f32.max(qx, qy), 0.0)
+}
+
+struct Laid {
+    cells: Vec<Cell>
+    rows: u32
+}
+
+/// Breaks the text into rows of at most `cols` signs, keeping words whole when they fit.
+fn wrap(text: [u32], script: remains.signs.Script, cols: u32) -> Laid {
+    let cells: Vec<Cell> = []
+    let row: u32 = 0
+    let col: u32 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == 10 {
+            if col > 0 {
+                row += 1
+                col = 0
+            }
+            i += 1
+            continue
+        }
+        if c == 32 {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < text.len() && text[end] != 32 && text[end] != 10 { end += 1 }
+        let len = (end - i).to_u32()
+        let gap: u32 = if col > 0 { 1 } else { 0 }
+        if col + gap + len > cols && col > 0 {
+            row += 1
+            col = 0
+        } else if gap == 1 {
+            cells.push(Cell { sign: remains.signs.DIVIDER, ch: 32, row, col })
+            col += 1
+        }
+        for k in i..end {
+            if col >= cols {
+                row += 1
+                col = 0
+            }
+            cells.push(Cell { sign: remains.signs.sign_of(text[k], script), ch: text[k], row, col })
+            col += 1
+        }
+        i = end
+    }
+    let rows = if col > 0 { row + 1 } else { row }
+    Laid { cells: move cells, rows }
+}
+
+struct Clean {
+    text: Vec<u32>
+    skipped: u32
+}
+
+/// Reduces a text to what the scribe can write: letters, spaces and line ends.
+fn clean(text: str, script: remains.signs.Script) -> Clean {
+    let out: Vec<u32> = []
+    let skipped: u32 = 0
+    for c0 in text.chars() {
+        let c: u32 = c0
+        let s = remains.signs.sign_of(c, script)
+        if s != remains.signs.NONE {
+            out.push(remains.signs.char_of(s, script))
+        } else if c == 10 {
+            out.push(10)
+        } else if c == 32 || c == 9 || c == 45 || c == 0x2014 || c == 0x2013 || c == 47 {
+            out.push(32)
+        } else if (c >= 48 && c <= 57) || c > 0x2100 || (c >= 0x100 && c < 0x600) {
+            skipped += 1
+        }
+    }
+    Clean { text: move out, skipped }
+}
+
+pub fn Tablet.new(text: str, script: remains.signs.Script, fate: Fate, seed: u32, w: u64, h: u64) -> Tablet {
+    let clean = clean(text, script)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let margin: f32 = 44.0
+    let pad: f32 = 40.0
+    let iw = wf - 2.0 * (margin + pad)
+    let ih = hf - 2.0 * (margin + pad)
+    // The largest writing that fits, as a scribe would plan it.
+    let size: f32 = 62.0
+    let laid = Laid { cells: [], rows: 0 }
+    let cols: u32 = 1
+    while true {
+        cols = std.num.max((iw / (size * 1.22)).to_u32(), 1u32)
+        laid = wrap(clean.text, script, cols)
+        if laid.rows.to_f32() * size * 1.46 <= ih || size <= 18.0 { break }
+        size -= 1.0
+    }
+    let cw = size * 1.22
+    let ch = size * 1.46
+    let rows = std.num.min(laid.rows, (ih / ch).to_u32())
+    let used: u32 = 1
+    let cells: Vec<Cell> = []
+    for c in laid.cells {
+        if c.row < rows {
+            used = std.num.max(used, c.col + 1)
+            cells.push(c)
+        }
+    }
+    let th = std.f32.max(rows.to_f32() * ch + 2.0 * pad, hf * 0.56)
+    let cx = wf * 0.5
+    let cy = hf * 0.5
+    let grid = Grid {
+        cols: used, rows, size, cw, ch,
+        x0: cx - used.to_f32() * cw * 0.5,
+        y0: cy - rows.to_f32() * ch * 0.5,
+    }
+    let n = w * h
+    let t = Tablet {
+        w, h, seed, fate, script, year: 0.0, grid,
+        cells: move cells, events: [], pressed: 0,
+        z: Vec.filled(n, 0.0f32), dirt: Vec.filled(n, 0.0f32), mask: Vec.filled(n, 0.0f32),
+        shard: Vec.filled(n, 0u8), blank: [], rate: Vec.filled(n, 0.0f32), grain: Vec.filled(n, 0.0f32),
+        edge: Vec.filled(n, 99.0f32), group_edge: Vec.filled(n, 99.0f32),
+        shards: [], tmp: Vec.filled(n, 0.0f32), snaps: [], skipped: clean.skipped,
+    }
+    let hw = std.f32.min(used.to_f32() * cw * 0.5 + pad + 8.0, wf * 0.5 - margin)
+    hw = std.f32.max(hw, th * 0.36)
+    shape(mut t, cx, cy, hw, th * 0.5)
+    crack_lines(mut t, cx, cy, hw, th * 0.5)
+    destiny(mut t, cx, cy, hw, th * 0.5)
+    t.blank = t.z.clone()
+    t
+}
+
+/// Pats the clay into a pillow and gives it an uneven body: some parts are simply weaker.
+fn shape(mut t: Tablet, cx: f32, cy: f32, hw: f32, hh: f32) {
+    let s = t.seed
+    for y in 0..t.h {
+        for x in 0..t.w {
+            let i = y * t.w + x
+            let fx = x.to_f32()
+            let fy = y.to_f32()
+            let wob = remains.noise.fbm(fx * 0.009, fy * 0.009, s + 5) * 7.0
+            let d = inside(fx, fy, cx, cy, hw, hh, 58.0) + wob
+            if d > 0.5 {
+                let r = std.f32.min(d / 58.0, 1.0)
+                let q = 1.0 - r
+                let dome = 1.0 - ((fx - cx) / hw) * ((fx - cx) / hw) * 0.5 - ((fy - cy) / hh) * ((fy - cy) / hh) * 0.5
+                t.mask[i] = 1.0
+                t.z[i] = THICK * (1.0 - q * q * q).sqrt() + dome * 7.0
+                    + remains.noise.fbm(fx * 0.02, fy * 0.02, s + 11) * 1.6
+                    + remains.noise.value(fx * 0.31, fy * 0.31, s + 12) * 0.16
+                t.rate[i] = std.f32.exp(remains.noise.fbm(fx * 0.0065, fy * 0.0065, s + 23) * 2.3)
+                t.grain[i] = remains.noise.unit(x.to_i32(), y.to_i32(), s + 31) * 0.6
+                    + (remains.noise.value(fx * 0.23, fy * 0.23, s + 32) + 1.0) * 0.7
+            }
+        }
+    }
+}
+
+/// Decides in advance where the tablet will break, as its flaws already have.
+fn crack_lines(mut t: Tablet, cx: f32, cy: f32, hw: f32, hh: f32) {
+    let d = remains.noise.Dice { seed: t.seed + 900 }
+    let nx: u64 = 3
+    let ny: u64 = 4
+    let turn = d.between(-0.6, 0.6)
+    let lose: u64 = match t.fate {
+        .Burned => 1,
+        .Forgotten => 2,
+        .Drowned => 3,
+    }
+    for j in 0..ny {
+        for i in 0..nx {
+            let px = cx + ((i.to_f32() + 0.5 + d.between(-0.42, 0.42)) / nx.to_f32() * 2.0 - 1.0) * hw
+            let py = cy + ((j.to_f32() + 0.5 + d.between(-0.42, 0.42)) / ny.to_f32() * 2.0 - 1.0) * hh
+            let group: u8 = if (py - cy) + (px - cx) * turn > 0.0 { 1 } else { 0 }
+            let far: f32 = 4.0
+            t.shards.push(Shard {
+                cx: px, cy: py, group,
+                lost: false,
+                dx: (px - cx) / hw * far + d.between(-3.0, 3.0),
+                dy: (py - cy) / hh * far + d.between(-3.0, 3.0),
+                rot: d.between(-0.022, 0.022),
+            })
+        }
+    }
+    // The same pieces go first whatever the fate, so fates can be compared.
+    let gone: u64 = 0
+    while gone < lose {
+        let k = std.num.min((d.next() * 12.0).to_u64(), 11u64)
+        if !t.shards[k].lost {
+            let p = t.shards[k]
+            p.lost = true
+            t.shards[k] = p
+            gone += 1
+        }
+    }
+    for y in 0..t.h {
+        for x in 0..t.w {
+            let i = y * t.w + x
+            if t.mask[i] > 0.0 {
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                let wx = fx + remains.noise.fbm(fx * 0.018, fy * 0.018, t.seed + 41) * 34.0
+                let wy = fy + remains.noise.fbm(fx * 0.018, fy * 0.018, t.seed + 42) * 34.0
+                let best: f32 = 1.0e9
+                let near: u64 = 0
+                for k in 0..t.shards.len() {
+                    let q = (wx - t.shards[k].cx) * (wx - t.shards[k].cx) + (wy - t.shards[k].cy) * (wy - t.shards[k].cy)
+                    if q < best {
+                        best = q
+                        near = k
+                    }
+                }
+                let a = t.shards[near]
+                let e: f32 = 99.0
+                let g: f32 = 99.0
+                for k in 0..t.shards.len() {
+                    if k != near {
+                        // Distance to the line halfway between the two centres.
+                        let b = t.shards[k]
+                        let ex = b.cx - a.cx
+                        let ey = b.cy - a.cy
+                        let q = (wx - b.cx) * (wx - b.cx) + (wy - b.cy) * (wy - b.cy)
+                        let m = (q - best) * 0.5 / (ex * ex + ey * ey).sqrt()
+                        e = std.f32.min(e, m)
+                        if a.group != b.group { g = std.f32.min(g, m) }
+                    }
+                }
+                t.shard[i] = near.to_u8()
+                t.edge[i] = e
+                t.group_edge[i] = g
+            }
+        }
+    }
+}
+
+/// Rolls everything that will happen over the next five thousand years.
+fn destiny(mut t: Tablet, cx: f32, cy: f32, hw: f32, hh: f32) {
+    let d = remains.noise.Dice { seed: t.seed + 77 }
+    let burial = d.between(60.0, 180.0)
+    let (flakes, first, second) = match t.fate {
+        .Forgotten => (30u64, d.between(900.0, 1500.0), d.between(2100.0, 3000.0)),
+        .Burned => (15u64, d.between(1200.0, 1900.0), d.between(2500.0, 3400.0)),
+        .Drowned => (44u64, d.between(500.0, 1000.0), d.between(1500.0, 2300.0)),
+    }
+    t.events.push(Event { year: burial, what: .Buried })
+    if t.fate is .Burned { t.events.push(Event { year: d.between(18.0, 50.0), what: .Fire }) }
+    if t.fate is .Drowned { t.events.push(Event { year: d.between(190.0, 380.0), what: .Flood }) }
+    t.events.push(Event { year: first, what: .Cracked })
+    t.events.push(Event { year: second, what: .Shattered })
+    for i in 0..flakes {
+        let big = d.next()
+        t.events.push(Event {
+            year: 150.0 + 4700.0 * d.next(), what: .Flake,
+            x: cx + d.between(-1.0, 1.0) * hw, y: cy + d.between(-1.0, 1.0) * hh,
+            r: 9.0 + 46.0 * big * big * big, depth: 3.0 + 7.0 * d.next(),
+        })
+    }
+    for i in 0..4u64 {
+        t.events.push(Event {
+            year: 100.0 + 4800.0 * d.next(), what: .Scratch,
+            x: cx + d.between(-0.9, 0.9) * hw, y: cy + d.between(-0.9, 0.9) * hh,
+            r: d.between(40.0, 190.0), depth: d.between(0.0, 6.28),
+        })
+    }
+    t.events.sort_by { a, b => if a.year < b.year { Ordering.Less } else { Ordering.Greater } }
+}
+
+/// Pushes the reed into `z`. `flat` is the surface before writing.
+pub fn press(mut z: [f32], flat: [f32], w: u64, h: u64, k: remains.signs.Stroke, size: f32) {
+    let wide = size * 0.25
+    let deep = size * 0.17
+    let dx = k.x1 - k.x0
+    let dy = k.y1 - k.y0
+    let len = std.f32.max((dx * dx + dy * dy).sqrt(), 1.0)
+    let ux = dx / len
+    let uy = dy / len
+    let rim: f32 = size * 0.06
+    let reach = wide * 0.5 + rim + 1.0
+    let xa = std.f32.max(std.f32.min(k.x0, k.x1) - reach, 0.0).to_u64()
+    let ya = std.f32.max(std.f32.min(k.y0, k.y1) - reach, 0.0).to_u64()
+    let xb = std.num.min((std.f32.max(k.x0, k.x1) + reach).to_u64() + 1, w)
+    let yb = std.num.min((std.f32.max(k.y0, k.y1) + reach).to_u64() + 1, h)
+    for y in ya..yb {
+        for x in xa..xb {
+            let i = y * w + x
+            let px = x.to_f32() - k.x0
+            let py = y.to_f32() - k.y0
+            let along = px * ux + py * uy
+            let off = (py * ux - px * uy).abs()
+            // The head's back edge bows inward, as a cut reed leaves it.
+            let back = along - size * 0.05 * (1.0 - 2.0 * off / wide)
+            let q = std.f32.clamp(1.0 - along / len, 0.0, 1.0)
+            let half = wide * 0.5 * (q * q * 0.62 + q * 0.26 + 0.12)
+            let side = half - off
+            let tip = len - along
+            let d = std.f32.min(std.f32.min(side, back), tip)
+            if d > 0.0 {
+                let floor = deep * (0.22 + 0.78 * q)
+                let v = floor * std.f32.min(side / half, 1.0) * std.f32.min(back / (size * 0.045), 1.0)
+                z[i] = std.f32.min(z[i], flat[i] - v)
+            } else if -d < rim && z[i] >= flat[i] - 0.02 {
+                let lip = size * 0.014 * (1.0 + d / rim)
+                z[i] = std.f32.max(z[i], flat[i] + lip)
+            }
+        }
+    }
+}
+
+/// Writes the next `n` signs. Returns how many are left.
+pub fn Tablet.write(mut t: Tablet, n: u64) -> u64 {
+    let g = t.grid
+    if t.pressed == 0 { rule_lines(mut t) }
+    let stop = std.num.min(t.pressed + n, t.cells.len())
+    for i in t.pressed..stop {
+        let c = t.cells[i]
+        let mx = g.x0 + (c.col.to_f32() + 0.5) * g.cw
+        let my = g.y0 + (c.row.to_f32() + 0.5) * g.ch
+        // A hand is never perfectly steady.
+        let jx = (remains.noise.unit(i.to_i32(), 1, t.seed) - 0.5) * g.size * 0.07
+        let jy = (remains.noise.unit(i.to_i32(), 2, t.seed) - 0.5) * g.size * 0.07
+        for k in remains.signs.strokes(c.sign) {
+            let placed = remains.signs.Stroke {
+                x0: mx + jx + k.x0 * g.size, y0: my + jy + k.y0 * g.size,
+                x1: mx + jx + k.x1 * g.size, y1: my + jy + k.y1 * g.size,
+            }
+            press(mut t.z, t.blank, t.w, t.h, placed, g.size)
+        }
+    }
+    t.pressed = stop
+    t.cells.len() - stop
+}
+
+/// Scribes ruled their lines first, by laying a taut string on the clay.
+fn rule_lines(mut t: Tablet) {
+    let g = t.grid
+    for r in 0..g.rows + 1 {
+        let yy = g.y0 + r.to_f32() * g.ch
+        for x in 0..t.w {
+            let bend = remains.noise.value(x.to_f32() * 0.012, r.to_f32() * 3.1, t.seed + 61) * 1.2
+            let c = yy + bend
+            for y in (c - 2.0).to_u64()..(c + 3.0).to_u64() {
+                let i = y * t.w + x
+                let q = 1.0 - (y.to_f32() - c).abs() / 1.6
+                if q > 0.0 && t.mask[i] > 0.0 { t.z[i] -= q * 0.9 }
+            }
+        }
+    }
+    t.blank = t.z.clone()
+}
+
+/// One step of weathering. Sharp edges round off, hollows fill, weak clay goes first.
+fn weather(mut out: [f32], mut dirt: [f32], src: [f32], mask: [f32], rate: [f32], grain: [f32], w: u64, h: u64, wear: f32, pit: f32, silt: f32) {
+    for y in 1..h - 1 {
+        let a = y * w
+        let c = src[a..a + w]
+        let up = src[a - w..a]
+        let dn = src[a + w..a + 2 * w]
+        let m = mask[a..a + w]
+        let mu = mask[a - w..a]
+        let md = mask[a + w..a + 2 * w]
+        let r = rate[a..a + w]
+        let g = grain[a..a + w]
+        for x in 1..w - 1 {
+            let z = c[x]
+            let lap = mu[x] * (up[x] - z) + md[x] * (dn[x] - z) + m[x - 1] * (c[x - 1] - z) + m[x + 1] * (c[x + 1] - z)
+            let k = std.f32.min(r[x] * wear, 0.2)
+            out[a + x] = z + m[x] * (lap * k - g[x] * r[x] * pit)
+            dirt[a + x] = std.f32.min(dirt[a + x] + std.f32.max(lap, 0.0) * silt * m[x], 1.0)
+        }
+    }
+}
+
+fn flake(mut t: Tablet, e: Event) {
+    let xa = std.f32.max(e.x - e.r * 1.5, 1.0).to_u64()
+    let ya = std.f32.max(e.y - e.r * 1.5, 1.0).to_u64()
+    let xb = std.num.min((e.x + e.r * 1.5).to_u64(), t.w - 1)
+    let yb = std.num.min((e.y + e.r * 1.5).to_u64(), t.h - 1)
+    for y in ya..yb {
+        for x in xa..xb {
+            let i = y * t.w + x
+            let dx = x.to_f32() - e.x
+            let dy = y.to_f32() - e.y
+            let d = (dx * dx + dy * dy).sqrt() / e.r + remains.noise.fbm(x.to_f32() * 0.05, y.to_f32() * 0.05, t.seed + 71) * 0.55
+            if d < 1.0 && t.mask[i] > 0.0 {
+                let bed = t.blank[i] - e.depth * std.f32.min((1.0 - d) * 3.0, 1.0)
+                    - remains.noise.fbm(x.to_f32() * 0.11, y.to_f32() * 0.11, t.seed + 72) * 1.5
+                if bed < t.z[i] {
+                    t.z[i] = bed
+                    t.dirt[i] *= 0.3
+                }
+            }
+        }
+    }
+}
+
+fn scratch(mut t: Tablet, e: Event) {
+    let ux = std.f32.cos(e.depth)
+    let uy = std.f32.sin(e.depth)
+    let n = (e.r * 2.0).to_u64()
+    for s in 0..n {
+        let q = s.to_f32() / n.to_f32()
+        let cx = e.x + ux * e.r * q + remains.noise.value(q * 5.0, e.x, t.seed) * 2.0
+        let cy = e.y + uy * e.r * q
+        if cx > 4.0 && cy > 4.0 && cx < t.w.to_f32() - 5.0 && cy < t.h.to_f32() - 5.0 {
+            for y in cy.to_u64() - 1..cy.to_u64() + 3 {
+                for x in cx.to_u64() - 1..cx.to_u64() + 3 {
+                    let i = y * t.w + x
+                    let d = std.f32.hypot(x.to_f32() - cx, y.to_f32() - cy)
+                    let cut = 2.6 * std.f32.min(q * 5.0, 1.0) * (1.0 - q * 0.6) * (1.0 - d / 1.8)
+                    if cut > 0.0 && t.mask[i] > 0.0 { t.z[i] = std.f32.min(t.z[i], t.blank[i] - cut) }
+                }
+            }
+        }
+    }
+}
+
+/// Chips the clay along a break.
+fn chip(mut t: Tablet, all: bool) {
+    for i in 0..t.z.len() {
+        let e = if all { t.edge[i] } else { t.group_edge[i] }
+        if e < 7.0 && t.mask[i] > 0.0 {
+            let x = (i % t.w).to_f32()
+            let y = (i / t.w).to_f32()
+            let wide = 3.2 + remains.noise.fbm(x * 0.06, y * 0.06, t.seed + 83) * 4.5
+            if e < wide {
+                let q = 1.0 - e / wide
+                t.z[i] -= q * q * 9.0
+            }
+        }
+    }
+}
+
+pub fn Tablet.year_of(t: Tablet, what: What) -> f32 {
+    for e in t.events {
+        if e.what == what { return e.year }
+    }
+    1.0e9
+}
+
+pub fn Tablet.is_lost(t: Tablet, shard: u8) -> bool {
+    t.shards[shard.to_u64()].lost && t.year >= t.year_of(.Shattered)
+}
+
+fn step(mut t: Tablet) {
+    let next = t.year + STEP
+    for i in 0..t.events.len() {
+        let e = t.events[i]
+        if e.year > t.year && e.year <= next {
+            match e.what {
+                .Flake => flake(mut t, e)
+                .Scratch => scratch(mut t, e)
+                .Cracked => chip(mut t, false)
+                .Shattered => chip(mut t, true)
+                _ => {}
+            }
+        }
+    }
+    let wear: f32 = 0.0017
+    let silt: f32 = 0.0006
+    // Fire turns clay to pottery. Water does the opposite.
+    if t.year >= t.year_of(.Fire) { wear *= 0.13 }
+    if t.year >= t.year_of(.Flood) {
+        wear *= 2.1
+        silt *= 2.0
+    }
+    if t.year < t.year_of(.Buried) { silt = 0.0 }
+    weather(mut t.tmp, mut t.dirt, t.z, t.mask, t.rate, t.grain, t.w, t.h, wear * STEP, wear * STEP * 0.09, silt * STEP)
+    std.mem.swap(mut t.z, mut t.tmp)
+    t.year = next
+}
+
+/// Moves the tablet to `year`, forwards or back. The same year always looks the same.
+pub fn Tablet.go(mut t: Tablet, year: f32) {
+    let target = std.f32.round(std.f32.clamp(year, 0.0, 5000.0) / STEP) * STEP
+    if t.snaps.len() == 0 { t.snaps.push(Snap { year: 0.0, z: t.z.clone(), dirt: t.dirt.clone() }) }
+    if target < t.year || target > t.year + SNAP_EVERY {
+        let pick: u64 = 0
+        for i in 0..t.snaps.len() {
+            if t.snaps[i].year <= target { pick = i }
+        }
+        if target < t.year || t.snaps[pick].year > t.year {
+            t.z = t.snaps[pick].z.clone()
+            t.dirt = t.snaps[pick].dirt.clone()
+            t.year = t.snaps[pick].year
+        }
+    }
+    while t.year < target {
+        step(mut t)
+        let last = t.snaps[t.snaps.len() - 1].year
+        if t.year >= last + SNAP_EVERY {
+            t.snaps.push(Snap { year: t.year, z: t.z.clone(), dirt: t.dirt.clone() })
+        }
+    }
+}
+
+test "time is repeatable in both directions" {
+    let t = Tablet.new("we were here", .Latin, .Forgotten, 7, 240, 300)
+    let _ = t.write(99)
+    t.go(1200.0)
+    let once = t.z.clone()
+    t.go(1700.0)
+    t.go(300.0)
+    t.go(1200.0)
+    assert t.z == once
+}

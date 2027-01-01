@@ -1,0 +1,476 @@
+namespace remains.reader
+
+// The reader is given the clay and nothing else: no text, no count of letters, no seed.
+// It knows what any epigrapher knows: the sign list, how the lines were ruled, and
+// which language it is looking at.
+
+const GW: u64 = 16
+const GH: u64 = 18
+const N: u64 = 288
+const SIGNS: u64 = 32
+
+/// What the reader thinks of one place on the tablet.
+@derive(Copy, Eq)
+pub enum State {
+    Clear
+    Damaged
+    Lost
+}
+
+pub struct Glimpse {
+    pub row: u32
+    pub col: u32
+    /// The best sign, or NONE.
+    pub sign: u8
+    pub state: State
+    pub sure: f32
+    /// How likely each sign is, as a natural logarithm.
+    logp: Vec<f32>
+}
+
+/// What the ideal signs look like through the reader's coarse eye, fresh and worn.
+pub struct SignList {
+    looks: Vec<f32>
+    known: Vec<u8>
+    size: f32
+}
+
+/// Averages a patch of `src` down to the reader's grid and centres it on zero.
+/// Returns the patch's contrast. `have` receives how much clay each square still has.
+fn glance(src: [f32], ok: [f32], w: u64, h: u64, cx: f32, cy: f32, size: f32, mut out: [f32], mut have: [f32]) -> f32 {
+    let sx = size * 1.3 / GW.to_f32()
+    let sy = size * 1.24 / GH.to_f32()
+    let sum: f32 = 0.0
+    let weight: f32 = 0.0
+    for gy in 0..GH {
+        for gx in 0..GW {
+            let px = cx + (gx.to_f32() - GW.to_f32() * 0.5) * sx
+            let py = cy + (gy.to_f32() - GH.to_f32() * 0.5) * sy
+            let a: f32 = 0.0
+            let m: f32 = 0.0
+            for ky in 0..3u64 {
+                for kx in 0..3u64 {
+                    let qx = px + (kx.to_f32() + 0.5) * sx / 3.0
+                    let qy = py + (ky.to_f32() + 0.5) * sy / 3.0
+                    if qx >= 0.0 && qy >= 0.0 && qx.to_u64() < w && qy.to_u64() < h {
+                        let i = qy.to_u64() * w + qx.to_u64()
+                        a += src[i] * ok[i]
+                        m += ok[i]
+                    }
+                }
+            }
+            let g = gy * GW + gx
+            have[g] = m / 9.0
+            out[g] = if m > 0.0 { a / m } else { 0.0 }
+            sum += out[g] * have[g]
+            weight += have[g]
+        }
+    }
+    if weight < 1.0 { return 0.0 }
+    let mean = sum / weight
+    let energy: f32 = 0.0
+    for g in 0..N {
+        out[g] = (out[g] - mean) * have[g]
+        energy += out[g] * out[g]
+    }
+    (energy / weight).sqrt()
+}
+
+pub fn SignList.new(size: f32, script: remains.signs.Script) -> SignList {
+    let w = (size * 4.0).to_u64()
+    let n = w * w
+    let looks: Vec<f32> = Vec.with_capacity<f32>(SIGNS * 2 * N)
+    let known: Vec<u8> = []
+    let flat: Vec<f32> = Vec.filled(n, 0.0f32)
+    let ok: Vec<f32> = Vec.filled(n, 1.0f32)
+    let line: Vec<f32> = Vec.filled(n, 0.0f32)
+    let soft: Vec<f32> = Vec.filled(n, 0.0f32)
+    let out: Vec<f32> = Vec.filled(N, 0.0f32)
+    let have: Vec<f32> = Vec.filled(N, 0.0f32)
+    let mid = w.to_f32() * 0.5
+    for s in 0..SIGNS {
+        let sign = s.to_u8()
+        let used = sign == remains.signs.DIVIDER || remains.signs.char_of(sign, script) != 0
+        known.push(if used { 1 } else { 0 })
+        let z: Vec<f32> = Vec.filled(n, 0.0f32)
+        for k in remains.signs.strokes(sign) {
+            let placed = remains.signs.Stroke {
+                x0: mid + k.x0 * size, y0: mid + k.y0 * size,
+                x1: mid + k.x1 * size, y1: mid + k.y1 * size,
+            }
+            remains.clay.press(mut z, flat, w, w, placed, size)
+        }
+        for wear in 0..2u64 {
+            if wear == 1 {
+                let r = std.num.max((size * 0.07).to_u64(), 1u64)
+                for pass in 0..2u64 {
+                    remains.light.blur(z, mut line, mut soft, w, w, r)
+                    std.mem.swap(mut z, mut soft)
+                }
+            }
+            remains.light.blur(z, mut line, mut soft, w, w, (size * 0.6).to_u64())
+            let high: Vec<f32> = Vec.filled(n, 0.0f32)
+            for i in 0..n { high[i] = z[i] - soft[i] }
+            let _ = glance(high, ok, w, w, mid, mid, size, mut out, mut have)
+            let norm: f32 = 0.0
+            for g in 0..N { norm += out[g] * out[g] }
+            let inv = 1.0 / std.f32.max(norm.sqrt(), 0.0001)
+            for g in 0..N { looks.push(out[g] * inv) }
+        }
+    }
+    SignList { looks: move looks, known: move known, size }
+}
+
+/// Looks at every place where a sign could be and writes down what it sees.
+pub fn SignList.read(l: SignList, t: remains.clay.Tablet) -> Vec<Glimpse> {
+    let n = t.w * t.h
+    let g = t.grid
+    // The reader has the pieces it was given, fitted back together.
+    let gone = t.year >= t.year_of(.Shattered)
+    let ok: Vec<f32> = Vec.filled(n, 0.0f32)
+    let z: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        if t.mask[i] > 0.0 && !(gone && t.shards[t.shard[i].to_u64()].lost) {
+            ok[i] = 1.0
+            z[i] = t.z[i]
+        }
+    }
+    // Subtract the tablet's own curve, estimated from the surface around each point.
+    let line: Vec<f32> = Vec.filled(n, 0.0f32)
+    let soft: Vec<f32> = Vec.filled(n, 0.0f32)
+    let near: Vec<f32> = Vec.filled(n, 0.0f32)
+    let r = (g.size * 0.6).to_u64()
+    remains.light.blur(z, mut line, mut soft, t.w, t.h, r)
+    remains.light.blur(ok, mut line, mut near, t.w, t.h, r)
+    for i in 0..n {
+        z[i] = if ok[i] > 0.0 { std.f32.clamp(z[i] - soft[i] / std.f32.max(near[i], 0.05), -g.size * 0.2, g.size * 0.08) } else { 0.0 }
+    }
+    let seen: Vec<Glimpse> = []
+    let patch: Vec<f32> = Vec.filled(N, 0.0f32)
+    let have: Vec<f32> = Vec.filled(N, 0.0f32)
+    let best: Vec<f32> = Vec.filled(SIGNS, 0.0f32)
+    let nudge = g.size * 0.055
+    for row in 0..g.rows {
+        for col in 0..g.cols {
+            let cx = g.x0 + (col.to_f32() + 0.5) * g.cw
+            let cy = g.y0 + (row.to_f32() + 0.5) * g.ch
+            for s in 0..SIGNS { best[s] = -1.0 }
+            let contrast: f32 = 0.0
+            let clay: f32 = 0.0
+            for k in 0..9u64 {
+                let ox = ((k % 3).to_f32() - 1.0) * nudge
+                let oy = ((k / 3).to_f32() - 1.0) * nudge
+                let c = glance(z, ok, t.w, t.h, cx + ox, cy + oy, g.size, mut patch, mut have)
+                if k == 4 {
+                    contrast = c
+                    for q in 0..N { clay += have[q] }
+                    clay /= N.to_f32()
+                }
+                if c <= 0.0 { continue }
+                let norm: f32 = 0.0
+                for q in 0..N { norm += patch[q] * patch[q] }
+                let inv = 1.0 / norm.sqrt()
+                for s in 0..SIGNS {
+                    if l.known[s] == 0 { continue }
+                    for v in 0..2u64 {
+                        let b = (s * 2 + v) * N
+                        let look = l.looks[b..b + N]
+                        let dot: f32 = 0.0
+                        let part: f32 = 0.0
+                        for q in 0..N {
+                            dot += patch[q] * look[q]
+                            part += look[q] * look[q] * have[q]
+                        }
+                        // Judge a broken sign only by the part that is still there.
+                        let m = dot * inv / std.f32.max(part, 0.3).sqrt()
+                        if m > best[s] { best[s] = m }
+                    }
+                }
+            }
+            seen.push(judge(row, col, best, contrast / g.size, clay))
+        }
+    }
+    seen
+}
+
+fn judge(row: u32, col: u32, best: [f32], contrast: f32, clay: f32) -> Glimpse {
+    let top: u64 = 0
+    for s in 0..SIGNS {
+        if best[s] > best[top] { top = s }
+    }
+    // Faint or broken signs blur every opinion toward "could be anything".
+    let faith = 22.0 * std.f32.clamp(contrast / 0.012, 0.15, 1.0) * std.f32.clamp(clay * 1.25 - 0.15, 0.05, 1.0)
+    let total: f32 = 0.0
+    let logp: Vec<f32> = Vec.filled(SIGNS, -30.0f32)
+    for s in 0..SIGNS {
+        if best[s] > -1.0 { total += std.f32.exp((best[s] - best[top]) * faith) }
+    }
+    for s in 0..SIGNS {
+        if best[s] > -1.0 { logp[s] = (best[s] - best[top]) * faith - std.f32.ln(std.f32.max(total, 1.0)) }
+    }
+    let sure = if total > 0.0 { 1.0 / total } else { 0.0 }
+    let m = best[top]
+    let state = if clay < 0.3 || contrast < 0.005 || m < 0.5 || sure < 0.16 {
+        State.Lost
+    } else if m > 0.66 && sure > 0.62 && clay > 0.8 {
+        State.Clear
+    } else {
+        State.Damaged
+    }
+    Glimpse { row, col, sign: if state is .Lost { remains.signs.NONE } else { top.to_u8() }, state, sure, logp: move logp }
+}
+
+@derive(Copy)
+struct Entry {
+    at: u32
+    len: u32
+    key: u32
+    weight: f32
+}
+
+/// Words the reader knows, most common first, grouped by length.
+pub struct Lexicon {
+    text: Vec<u32>
+    keys: Vec<u8>
+    by_len: Vec<Vec<Entry>>
+    total: f32
+}
+
+/// Reads lines of `word count`.
+pub fn Lexicon.new(source: str, script: remains.signs.Script) -> Lexicon {
+    let lex = Lexicon { text: [], keys: [], by_len: [], total: 1.0 }
+    for i in 0..24u64 { lex.by_len.push([]) }
+    let word: Vec<u32> = []
+    let count: u64 = 0
+    let digits = false
+    for c0 in source.chars() {
+        let c: u32 = c0
+        if c == 10 {
+            let n = word.len()
+            if n > 0 && n < 24 && count > 0 {
+                let at = lex.text.len().to_u32()
+                let key = lex.keys.len().to_u32()
+                let good = true
+                for x in word {
+                    let s = remains.signs.sign_of(x, script)
+                    if s == remains.signs.NONE { good = false }
+                    lex.text.push(x)
+                    lex.keys.push(s)
+                }
+                lex.total += count.to_f32()
+                if good { lex.by_len[n].push(Entry { at, len: n.to_u32(), key, weight: std.f32.ln(count.to_f32()) }) }
+            }
+            word.clear()
+            count = 0
+            digits = false
+        } else if c == 32 {
+            digits = true
+        } else if digits {
+            if c >= 48 && c <= 57 { count = count * 10 + (c - 48).to_u64() }
+        } else {
+            word.push(c)
+        }
+    }
+    lex
+}
+
+/// One way to read a run of signs: a word from the list, or just the signs as they stand.
+@derive(Copy)
+struct Guess {
+    score: f32
+    word: i64
+    sure: f32
+}
+
+/// How well `seen` fits a single word, as a log probability. Lost places fit anything.
+fn explain(lex: Lexicon, seen: [Glimpse]) -> Guess {
+    let n = seen.len()
+    // A string of signs in no word list: possible, but dearer with every letter.
+    let plain: f32 = -7.5
+    for g in seen {
+        plain -= 3.0
+        if !(g.state is .Lost) {
+            plain += std.f32.ln(std.f32.max(g.sure, 0.001))
+            if g.sign == remains.signs.DIVIDER { plain -= 6.0 }
+        }
+    }
+    if n >= 24 { return Guess { score: plain, word: -1, sure: 0.0 } }
+    let ln_total = std.f32.ln(lex.total)
+    let top: f32 = -1.0e9
+    let pick: i64 = -1
+    let sum: f32 = 0.0
+    for i in 0..lex.by_len[n].len() {
+        let e = lex.by_len[n][i]
+        let score = e.weight - ln_total
+        let floor = std.f32.max(plain, top) - 8.0
+        for k in 0..n {
+            if score < floor { break }
+            if !(seen[k].state is .Lost) {
+                score += std.f32.max(seen[k].logp[lex.keys[e.key.to_u64() + k].to_u64()], -11.0)
+            }
+        }
+        if score < floor { continue }
+        if score > top {
+            // Keep the running total relative to the best word so far.
+            sum = sum * std.f32.exp(std.f32.max(top - score, -60.0)) + 1.0
+            top = score
+            pick = i.to_i64()
+        } else {
+            sum += std.f32.exp(score - top)
+        }
+    }
+    if top > plain { Guess { score: top, word: pick, sure: 1.0 / sum } } else { Guess { score: plain, word: -1, sure: 0.0 } }
+}
+
+pub struct Word {
+    pub row: u32
+    pub col: u32
+    pub len: u32
+    /// What the signs say, with 0 where nothing can be read.
+    pub raw: Vec<u32>
+    /// The restored word, empty if the reader gave up.
+    pub text: Vec<u32>
+    pub sure: f32
+}
+
+/// Reads each line as a whole, weighing every way to divide it into words at once.
+/// A worn divider is then found by the words on either side of it.
+pub fn restore(lex: Lexicon, seen: [Glimpse], grid: remains.clay.Grid, script: remains.signs.Script) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let cols = grid.cols.to_u64()
+    for row in 0..grid.rows.to_u64() {
+        let line = seen[row * cols..(row + 1) * cols]
+        // Bare clay after the last legible sign counts as the end of the line.
+        let end = cols
+        while end > 0 && line[end - 1].state is .Lost { end -= 1 }
+        if end == 0 { continue }
+        // best[j]: the best reading of the first j places, with a word ending at j.
+        let best: Vec<f32> = Vec.filled(end + 1, -1.0e9f32)
+        let from: Vec<u64> = Vec.filled(end + 1, 0u64)
+        let how: Vec<Guess> = Vec.filled(end + 1, Guess { score: 0.0, word: -1, sure: 0.0 })
+        for j in 1..end + 1 {
+            for i in 0..j {
+                let before: f32 = 0.0
+                if i > 0 {
+                    // A word can only start after a divider, seen or supposed.
+                    if i < 2 || best[i - 1] < -1.0e8 { continue }
+                    let gap = line[i - 1]
+                    before = best[i - 1] - 0.3
+                    if !(gap.state is .Lost) { before += std.f32.max(gap.logp[remains.signs.DIVIDER.to_u64()], -14.0) }
+                }
+                if before < best[j] { continue }
+                let g = explain(lex, line[i..j])
+                if before + g.score > best[j] {
+                    best[j] = before + g.score
+                    from[j] = i
+                    how[j] = g
+                }
+            }
+        }
+        let stops: Vec<u64> = []
+        let j = end
+        while true {
+            stops.push(j)
+            if from[j] == 0 { break }
+            j = from[j] - 1
+        }
+        for q in 0..stops.len() {
+            let to = stops[stops.len() - 1 - q]
+            let at = from[to]
+            let part = line[at..to]
+            let raw: Vec<u32> = []
+            let legible: u64 = 0
+            for g in part {
+                raw.push(if g.sign == remains.signs.NONE { 0 } else { remains.signs.char_of(g.sign, script) })
+                if !(g.state is .Lost) { legible += 1 }
+            }
+            let word = Word { row: row.to_u32(), col: at.to_u32(), len: (to - at).to_u32(), raw: move raw, text: [], sure: 0.0 }
+            let g = how[to]
+            // With too little left, an honest reader writes nothing.
+            if g.word >= 0 && legible * 5 >= (to - at) * 2 {
+                let e = lex.by_len[to - at][g.word.to_u64()]
+                word.text = lex.text[e.at.to_u64()..(e.at + e.len).to_u64()].to_vec()
+                word.sure = g.sure
+            }
+            out.push(move word)
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Tally {
+    pub right: u32
+    pub wrong: u32
+    pub lost: u32
+}
+
+/// Compares a reading with what was really written. Only the page asks this; the reader cannot.
+pub fn mark(t: remains.clay.Tablet, seen: [Glimpse]) -> Tally {
+    let tally = Tally { right: 0, wrong: 0, lost: 0 }
+    for c in t.cells {
+        if c.sign == remains.signs.DIVIDER { continue }
+        let g = seen[(c.row * t.grid.cols + c.col).to_u64()]
+        if g.state is .Lost {
+            tally.lost += 1
+        } else if g.sign == c.sign {
+            tally.right += 1
+        } else {
+            tally.wrong += 1
+        }
+    }
+    tally
+}
+
+fn push_char(mut s: str, c: u32) {
+    if c == 0 {
+        s.push("·")
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    if c < 0x80 {
+        b.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        b.push_byte((0xc0 | (c >> 6)).to_u8())
+        b.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        b.push_byte((0xe0 | (c >> 12)).to_u8())
+        b.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        b.push_byte((0x80 | (c & 63)).to_u8())
+    }
+    s.push(b.to_str() ?? "")
+}
+
+pub fn spell(cs: [u32]) -> str {
+    let s = ""
+    for c in cs { push_char(mut s, c) }
+    s
+}
+
+test "a fresh tablet reads back perfectly in both scripts" {
+    let words = "quick wizard jumps over lazy foxes having black thumbs"
+    let t = remains.clay.Tablet.new(words, .Latin, .Forgotten, 5, 900, 1120)
+    let _ = t.write(1000)
+    let m = mark(t, SignList.new(t.grid.size, t.script).read(t))
+    assert m.wrong == 0 && m.lost == 0 && m.right == 46
+    let a = remains.clay.Tablet.new("أبجد هوز حطي كلمن سعفص قرشت ثخذ ضظغ", .Arabic, .Forgotten, 6, 900, 1120)
+    let _ = a.write(1000)
+    let k = mark(a, SignList.new(a.grid.size, a.script).read(a))
+    assert k.wrong == 0 && k.lost == 0 && k.right == 28
+}
+
+test "fire protects the writing and water ruins it" {
+    let read: Vec<u32> = []
+    for fate in [remains.clay.Fate.Burned, remains.clay.Fate.Forgotten, remains.clay.Fate.Drowned] {
+        let sum: u32 = 0
+        for seed in 1..4u32 {
+            let t = remains.clay.Tablet.new("someone waited at the door", .Latin, fate, seed, 500, 620)
+            let _ = t.write(100)
+            t.go(2000.0)
+            sum += mark(t, SignList.new(t.grid.size, t.script).read(t)).right
+        }
+        read.push(sum)
+    }
+    assert read[0] > read[1]
+    assert read[1] > read[2]
+}

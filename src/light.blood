@@ -1,0 +1,271 @@
+namespace remains.light
+
+const GROUND: u32 = 0xffffffff
+
+@derive(Copy)
+struct Box4 {
+    xa: u64
+    ya: u64
+    xb: u64
+    yb: u64
+}
+
+/// The tablet as it lies on the table: pieces drifted apart, lost ones gone.
+pub struct Scene {
+    pub v: Vec<f32>
+    pub src: Vec<u32>
+    soft: Vec<f32>
+    line: Vec<f32>
+    shade: Vec<f32>
+    boxes: Vec<Box4>
+}
+
+pub fn Scene.new(t: remains.clay.Tablet) -> Scene {
+    let n = t.w * t.h
+    let boxes: Vec<Box4> = []
+    for k in 0..t.shards.len() { boxes.push(Box4 { xa: t.w, ya: t.h, xb: 0, yb: 0 }) }
+    for y in 0..t.h {
+        for x in 0..t.w {
+            let i = y * t.w + x
+            if t.mask[i] > 0.0 {
+                let k = t.shard[i].to_u64()
+                let b = boxes[k]
+                b.xa = std.num.min(b.xa, x)
+                b.ya = std.num.min(b.ya, y)
+                b.xb = std.num.max(b.xb, x)
+                b.yb = std.num.max(b.yb, y)
+                boxes[k] = b
+            }
+        }
+    }
+    Scene {
+        v: Vec.filled(n, 0.0f32), src: Vec.filled(n, GROUND), soft: Vec.filled(n, 0.0f32),
+        line: Vec.filled(n, 0.0f32), shade: Vec.filled(n, 0.0f32), boxes: move boxes,
+    }
+}
+
+/// Lays the pieces out for the tablet's current year.
+pub fn Scene.lay(mut s: Scene, t: remains.clay.Tablet) {
+    let cracked = t.year_of(.Cracked)
+    let shattered = t.year_of(.Shattered)
+    let n = t.w * t.h
+    if t.year < cracked {
+        for i in 0..n {
+            if t.mask[i] > 0.0 {
+                s.v[i] = t.z[i]
+                s.src[i] = i.to_u32()
+            } else {
+                s.v[i] = 0.0
+                s.src[i] = GROUND
+            }
+        }
+    } else {
+        for i in 0..n {
+            s.v[i] = 0.0
+            s.src[i] = GROUND
+        }
+        // Soil settles and pushes the pieces apart over a century or two.
+        let a = std.f32.smoothstep(cracked - 10.0, cracked + 160.0, t.year)
+        let b = std.f32.smoothstep(shattered - 10.0, shattered + 220.0, t.year)
+        let mx = t.w.to_f32() * 0.5
+        let my = t.h.to_f32() * 0.5
+        for k in 0..t.shards.len() {
+            let p = t.shards[k]
+            if t.is_lost(k.to_u8()) || s.boxes[k].xb == 0 { continue }
+            let side: f32 = if p.group == 1 { 1.0 } else { -1.0 }
+            // Whole halves move first, then each piece on its own.
+            let turn = side * 0.008 * a + p.rot * b
+            let px = mx + (p.cx - mx) * b
+            let py = my + (p.cy - my) * b
+            let ox = side * 1.5 * a + p.dx * b
+            let oy = side * 5.0 * a + p.dy * b
+            let cs = std.f32.cos(turn)
+            let sn = std.f32.sin(turn)
+            let bx = s.boxes[k]
+            let xa = std.num.max(bx.xa, 22u64) - 21
+            let ya = std.num.max(bx.ya, 22u64) - 21
+            let xb = std.num.min(bx.xb + 21, t.w - 2)
+            let yb = std.num.min(bx.yb + 21, t.h - 2)
+            for y in ya..yb {
+                for x in xa..xb {
+                    let qx = x.to_f32() - ox - px
+                    let qy = y.to_f32() - oy - py
+                    let fx = qx * cs + qy * sn + px
+                    let fy = qy * cs - qx * sn + py
+                    if fx < 1.0 || fy < 1.0 { continue }
+                    let ix = (fx + 0.5).to_u64()
+                    let iy = (fy + 0.5).to_u64()
+                    if ix + 2 >= t.w || iy + 2 >= t.h { continue }
+                    let i = iy * t.w + ix
+                    if t.shard[i].to_u64() != k || t.mask[i] == 0.0 { continue }
+                    let gx = fx.to_u64()
+                    let gy = fy.to_u64()
+                    let u = fx - gx.to_f32()
+                    let w = fy - gy.to_f32()
+                    let j = gy * t.w + gx
+                    let m = t.mask[j] * t.mask[j + 1] * t.mask[j + t.w] * t.mask[j + t.w + 1]
+                    let z = if m > 0.0 {
+                        let top = t.z[j] + (t.z[j + 1] - t.z[j]) * u
+                        let low = t.z[j + t.w] + (t.z[j + t.w + 1] - t.z[j + t.w]) * u
+                        top + (low - top) * w
+                    } else {
+                        t.z[i]
+                    }
+                    let o = y * t.w + x
+                    if z > s.v[o] {
+                        s.v[o] = z
+                        s.src[o] = i.to_u32()
+                    }
+                }
+            }
+        }
+    }
+    blur(s.v, mut s.line, mut s.soft, t.w, t.h, 6)
+}
+
+/// A box blur in two passes, using running sums.
+pub fn blur(src: [f32], mut line: [f32], mut out: [f32], w: u64, h: u64, r: u64) {
+    let inv = 1.0 / (2 * r + 1).to_f32()
+    for y in 0..h {
+        let a = y * w
+        let sum = src[a] * (r + 1).to_f32()
+        for x in 0..r { sum += src[a + std.num.min(x, w - 1)] }
+        for x in 0..w {
+            sum += src[a + std.num.min(x + r, w - 1)]
+            line[a + x] = sum * inv
+            sum -= src[a + (if x >= r { x - r } else { 0 })]
+        }
+    }
+    // Each output row is a running sum of whole rows, which keeps memory access in order.
+    let col: Vec<f32> = Vec.filled(w, 0.0f32)
+    for x in 0..w { col[x] = line[x] * (r + 1).to_f32() }
+    for k in 0..r {
+        let b = std.num.min(k, h - 1) * w
+        for x in 0..w { col[x] += line[b + x] }
+    }
+    for y in 0..h {
+        let hi = std.num.min(y + r, h - 1) * w
+        let lo = (if y >= r { y - r } else { 0 }) * w
+        let a = y * w
+        for x in 0..w {
+            let s = col[x] + line[hi + x]
+            out[a + x] = s * inv
+            col[x] = s - line[lo + x]
+        }
+    }
+}
+
+/// Finds how deep in shadow each point lies, by carrying the shadow's height along the light.
+fn cast(v: [f32], mut shade: [f32], w: u64, h: u64, lx: f32, ly: f32, slope: f32) {
+    let vertical = ly.abs() >= lx.abs()
+    let major = std.f32.max(ly.abs(), lx.abs())
+    let minor = if vertical { lx / major } else { ly / major }
+    let drop = slope / major
+    let toward = if vertical { ly } else { lx }
+    let outer = if vertical { h } else { w }
+    let inner = if vertical { w } else { h }
+    let so = if vertical { w } else { 1u64 }
+    let si = if vertical { 1u64 } else { w }
+    let whole = std.f32.floor(minor)
+    let part = minor - whole
+    let shift = whole.to_i64()
+    for o in 0..outer {
+        // March away from the light, so the neighbour nearer to it is already done.
+        let p = if toward < 0.0 { o } else { outer - 1 - o }
+        if o == 0 {
+            for i in 0..inner { shade[p * so + i * si] = v[p * so + i * si] }
+            continue
+        }
+        let q = if toward < 0.0 { p - 1 } else { p + 1 }
+        for i in 0..inner {
+            let j = i.to_i64() + shift
+            let here = p * so + i * si
+            if j < 0 || j + 1 >= inner.to_i64() {
+                shade[here] = v[here]
+            } else {
+                let b = q * so + j.to_u64() * si
+                let up = shade[b] + (shade[b + si] - shade[b]) * part - drop
+                shade[here] = std.f32.max(v[here], up)
+            }
+        }
+    }
+}
+
+@inline
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@inline
+fn byte(x: f32) -> u8 { (std.f32.clamp(x, 0.0, 1.0).sqrt() * 255.0).to_u8() }
+
+/// Paints the scene as RGBA. The table stays transparent except for the shadow on it.
+/// (lx, ly) points toward the lamp; `slope` is the tangent of its height.
+pub fn Scene.paint(mut s: Scene, t: remains.clay.Tablet, lx: f32, ly: f32, slope: f32, mut out: [u8]) {
+    let w = t.w
+    let h = t.h
+    let len = std.f32.max((lx * lx + ly * ly).sqrt(), 0.001)
+    let ux = lx / len
+    let uy = ly / len
+    cast(s.v, mut s.shade, w, h, ux, uy, slope)
+    let lz = slope / (1.0 + slope * slope).sqrt()
+    let flat = 1.0 / (1.0 + slope * slope).sqrt()
+    let ax = ux * flat
+    let ay = uy * flat
+    let damp = std.f32.clamp(1.0 - t.year / 60.0, 0.0, 1.0)
+    let burn = std.f32.smoothstep(0.0, 30.0, t.year - t.year_of(.Fire))
+    let flood = std.f32.smoothstep(0.0, 300.0, t.year - t.year_of(.Flood))
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let i = y * w + x
+            let o = i * 4
+            let z = s.v[i]
+            let gloom = std.f32.clamp((s.shade[i] - z) * 0.42, 0.0, 1.0)
+            let from = s.src[i]
+            if from == GROUND {
+                let near = std.f32.clamp(s.soft[i] * 0.03, 0.0, 0.4)
+                out[o] = 6
+                out[o + 1] = 10
+                out[o + 2] = 34
+                out[o + 3] = (std.f32.min(gloom * 0.55 + near, 0.86) * 255.0).to_u8()
+                continue
+            }
+            let k = from.to_u64()
+            let dx = std.f32.clamp((s.v[i + 1] - s.v[i - 1]) * 0.5, -3.0, 3.0)
+            let dy = std.f32.clamp((s.v[i + w] - s.v[i - w]) * 0.5, -3.0, 3.0)
+            let inv = 1.0 / (dx * dx + dy * dy + 1.0).sqrt()
+            let facing = std.f32.max((lz - dx * ax - dy * ay) * inv, 0.0)
+            let lit = facing * (1.0 - gloom)
+            let hollow = std.f32.clamp(1.0 + (z - s.soft[i]) * 0.13, 0.35, 1.12)
+            let stain = t.rate[k]
+            let grit = 0.93 + t.grain[k] * 0.055
+            let uneven = std.f32.clamp(0.55 + stain * 0.22, 0.6, 1.0)
+            // Raw clay is a cool buff. Kiln or house fire brings out the iron, and soots it.
+            let r = mix(0.60, 0.43, damp)
+            let g = mix(0.475, 0.335, damp)
+            let b = mix(0.33, 0.235, damp)
+            if burn > 0.0 {
+                let soot = std.f32.clamp((stain - 1.35) * 0.9, 0.0, 0.82) * burn
+                r = mix(mix(r, 0.70, burn), 0.085, soot)
+                g = mix(mix(g, 0.315, burn), 0.07, soot)
+                b = mix(mix(b, 0.17, burn), 0.065, soot)
+            }
+            if flood > 0.0 {
+                r = mix(r, 0.40, flood * 0.7)
+                g = mix(g, 0.375, flood * 0.7)
+                b = mix(b, 0.29, flood * 0.7)
+            }
+            let soil = t.dirt[k] * 0.62
+            r = mix(r, 0.52, soil)
+            g = mix(g, 0.46, soil)
+            b = mix(b, 0.37, soil)
+            let tone = grit * uneven
+            let sun = lit * 1.72
+            let sky = hollow * 0.2
+            let hx = -dx * inv * 0.9 + 0.0
+            let gloss = damp * lit * std.f32.max(1.0 - (facing - 0.86).abs() * 7.0, 0.0) * 0.16 * (1.0 - hx * hx)
+            out[o] = byte(r * tone * (sun * 1.0 + sky * 0.86) + gloss)
+            out[o + 1] = byte(g * tone * (sun * 0.94 + sky * 0.95) + gloss)
+            out[o + 2] = byte(b * tone * (sun * 0.82 + sky * 1.25) + gloss)
+            out[o + 3] = 255
+        }
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "remains"
+    version: "0.1.0"
+    entry: "remains.cli.main"
+    ffi: Ffi { symbols: ["remains_*"] }
+    deps: [Dep { name: "image", source: .Blood }]
+}

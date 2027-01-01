@@ -1,0 +1,136 @@
+namespace remains.web
+
+/// Everything one page holds between calls.
+struct Studio {
+    tablet: remains.clay.Tablet
+    scene: remains.light.Scene
+    signs: remains.reader.SignList
+    lex: remains.reader.Lexicon
+}
+
+struct Holder {
+    studio: Studio
+}
+
+fn script_of(n: u32) -> remains.signs.Script { if n == 1 { .Arabic } else { .Latin } }
+
+/// Rolls out new clay. Returns a handle, or 0 if the text is not UTF-8.
+@export("remains_new")
+pub fn create(text: [u8], words: [u8], script: u32, fate: u32, seed: u32, w: u32, h: u32) -> u64 {
+    let body = std.text.from_utf8_lossy(text)
+    let source = std.text.from_utf8_lossy(words)
+    let s = script_of(script)
+    let tablet = remains.clay.Tablet.new(body, s, remains.clay.Fate.of(fate), seed, w.to_u64(), h.to_u64())
+    let studio = Studio {
+        scene: remains.light.Scene.new(tablet),
+        signs: remains.reader.SignList.new(tablet.grid.size, s),
+        lex: remains.reader.Lexicon.new(source, s),
+        tablet: move tablet,
+    }
+    studio.scene.lay(studio.tablet)
+    match move std.hot.try_box_new(Holder { studio: move studio }) {
+        .Ok(id) => id,
+        .Err(_) => 0,
+    }
+}
+
+@export("remains_free")
+pub fn free(id: u64) -> u32 { if std.hot.try_box_drop<Holder>(id) { 1 } else { 0 } }
+
+/// Presses the next `n` signs. Returns how many remain.
+@export("remains_write")
+pub fn write(id: u64, n: u32) -> u32 {
+    std.hot.try_with_box_mut<Holder, u32>(id, { mut s =>
+        let left = s.studio.tablet.write(n.to_u64())
+        s.studio.scene.lay(s.studio.tablet)
+        left.to_u32()
+    }) ?? 0
+}
+
+@export("remains_go")
+pub fn go(id: u64, year: f32) -> f32 {
+    std.hot.try_with_box_mut<Holder, f32>(id, { mut s =>
+        s.studio.tablet.go(year)
+        s.studio.scene.lay(s.studio.tablet)
+        s.studio.tablet.year
+    }) ?? 0.0
+}
+
+@export("remains_paint")
+pub fn paint(id: u64, lx: f32, ly: f32, slope: f32, mut out: [u8]) -> u32 {
+    // The pixels belong to the caller, so take the studio out while drawing into them.
+    let .Some(s) = std.hot.try_box_take<Holder>(id) else { return 0 }
+    s.studio.scene.paint(s.studio.tablet, lx, ly, slope, mut out)
+    let _ = std.hot.try_box_put(id, move s)
+    1
+}
+
+fn put(id: u64, text: str, mut out: [u8]) -> u32 {
+    let b = std.bytes.of_str(text)
+    if b.len() > out.len() { return 0 }
+    for i in 0..b.len() { out[i] = b[i] }
+    b.len().to_u32()
+}
+
+/// The story of this tablet and its layout, as JSON.
+@export("remains_story")
+pub fn story(id: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box_mut<Holder, str>(id, { mut s =>
+        s.studio.tablet.story()
+    }) ?? "{}"
+    put(id, text, mut out)
+}
+
+/// Reads the clay as it is now, as JSON.
+@export("remains_read")
+pub fn read(id: u64, mut out: [u8]) -> u32 {
+    let text = std.hot.try_with_box_mut<Holder, str>(id, { mut s => s.studio.reading() }) ?? "{}"
+    put(id, text, mut out)
+}
+
+fn remains.clay.Tablet.story(t: remains.clay.Tablet) -> str {
+    let s = "{\"signs\":${t.cells.len()},\"rows\":${t.grid.rows},\"cols\":${t.grid.cols},\"skipped\":${t.skipped},\"events\":["
+    let first = true
+    for e in t.events {
+        let name = match e.what {
+            .Fire => "fire",
+            .Flood => "flood",
+            .Buried => "buried",
+            .Cracked => "cracked",
+            .Shattered => "shattered",
+            .Flake | .Scratch => "",
+        }
+        if name.is_empty() { continue }
+        if !first { s.push(",") }
+        first = false
+        s.push("[\"$name\",${e.year.to_u32()}]")
+    }
+    s.push("]}")
+    s
+}
+
+fn Studio.reading(s: Studio) -> str {
+    let seen = s.signs.read(s.tablet)
+    let m = remains.reader.mark(s.tablet, seen)
+    let cols = s.tablet.grid.cols
+    let out = "{\"right\":${m.right},\"wrong\":${m.wrong},\"lost\":${m.lost},\"words\":["
+    let first = true
+    for w in remains.reader.restore(s.lex, seen, s.tablet.grid, s.tablet.script) {
+        if !first { out.push(",") }
+        first = false
+        // One digit per place: 0 clear, 1 damaged, 2 lost.
+        let states = ""
+        for k in 0..w.len {
+            states.push(match seen[(w.row * cols + w.col + k).to_u64()].state {
+                .Clear => "0",
+                .Damaged => "1",
+                .Lost => "2",
+            })
+        }
+        let raw = remains.reader.spell(w.raw)
+        let text = remains.reader.spell(w.text)
+        out.push("[${w.row},\"$raw\",\"$states\",\"$text\",${(w.sure * 100.0).to_u32()}]")
+    }
+    out.push("]}")
+    out
+}

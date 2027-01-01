@@ -1,0 +1,134 @@
+namespace remains.cli
+
+struct Usage {
+    text: str
+}
+
+const HELP: str = """
+remains: write something in clay and find out what is left of it
+
+  remains "your words" [--years N] [--fate forgotten|burned|drowned]
+          [--seed N] [--arabic] [--words FILE] [--png FILE] [--light DEGREES]
+  remains --trial N [--fate ..] [--years N] "your words"
+"""
+
+fn save(t: remains.clay.Tablet, degrees: f32, path: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let s = remains.light.Scene.new(t)
+    s.lay(t)
+    let px: Vec<u8> = Vec.filled(t.w * t.h * 4, 0u8)
+    let a = degrees * std.f32.PI / 180.0
+    s.paint(t, std.f32.cos(a), -std.f32.sin(a), 0.52, mut px)
+    // Lay it on lapis, like the page does.
+    for i in 0..t.w * t.h {
+        let o = i * 4
+        let k = px[o + 3].to_u32()
+        let bg: [u32; 3] = [30, 58, 138]
+        for c in 0..3u64 { px[o + c] = ((px[o + c].to_u32() * k + bg[c] * (255 - k)) / 255).to_u8() }
+        px[o + 3] = 255
+    }
+    let png = image.png_encode(image.Image { w: t.w.to_u32(), h: t.h.to_u32(), pixels: move px })?
+    std.sys.Fs.write(path, png)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            Usage { text } => {
+                std.sys.Stdio.eprintln(text)
+                2
+            }
+            _ => {
+                std.sys.Stdio.eprintln("remains: could not read or write a file, or an option is not a number")
+                1
+            }
+        }
+    }
+}
+
+fn run() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Usage, std.sys.IoError, std.Malformed, std.Overflow, image.Error } {
+    let args = std.os.args()
+    let text = ""
+    let years: f32 = 4000.0
+    let fate = remains.clay.Fate.Forgotten
+    let script = remains.signs.Script.Latin
+    let seed: u32 = 1
+    let png = ""
+    let light: f32 = 140.0
+    let words = ""
+    let trial: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--arabic" {
+            script = .Arabic
+            continue
+        }
+        if !a.starts_with("--") {
+            text = a.replace("\\n", "\n")
+            continue
+        }
+        if i >= args.len() { fail Usage { text: HELP.clone() } }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--years" => years = std.num.parse_f64(v)?.to_f32()
+            "--seed" => seed = std.num.parse_u64(v)?.to_u32()
+            "--words" => words = std.sys.Fs.read_text(v)?
+            "--trial" => trial = std.num.parse_u64(v)?
+            "--png" => png = v.clone()
+            "--light" => light = std.num.parse_f64(v)?.to_f32()
+            "--fate" => fate = match v {
+                "forgotten" => .Forgotten,
+                "burned" => .Burned,
+                "drowned" => .Drowned,
+                _ => fail Usage { text: "remains: --fate is forgotten, burned or drowned" },
+            }
+            _ => fail Usage { text: HELP.clone() }
+        }
+    }
+    if text.trim().is_empty() { fail Usage { text: HELP.clone() } }
+    if trial > 0 { return survey(text, script, fate, trial, seed)? }
+    let t = remains.clay.Tablet.new(text, script, fate, seed, 900, 1120)
+    let _ = t.write(100000)
+    t.go(years)
+    let seen = remains.reader.SignList.new(t.grid.size, script).read(t)
+    let lex = remains.reader.Lexicon.new(words, script)
+    let row: u32 = 0
+    let out = ""
+    for w in remains.reader.restore(lex, seen, t.grid, script) {
+        while row < w.row {
+            out.push("\n")
+            row += 1
+        }
+        let raw = remains.reader.spell(w.raw)
+        if w.text.len() == 0 {
+            out.push("$raw ")
+        } else {
+            let best = remains.reader.spell(w.text)
+            if best == raw { out.push("$raw ") } else { out.push("$raw[$best] ") }
+        }
+    }
+    let m = remains.reader.mark(t, seen)
+    std.sys.Stdio.write_out("$out\n\n${m.right} letters read correctly, ${m.wrong} misread, ${m.lost} lost\n")?
+    if !png.is_empty() { save(t, light, png)? }
+}
+
+/// Buries many copies of the same text and counts what can be read every 500 years.
+fn survey(text: str, script: remains.signs.Script, fate: remains.clay.Fate, trials: u64, seed: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for k in 0..trials {
+        let t = remains.clay.Tablet.new(text, script, fate, seed + k.to_u32(), 900, 1120)
+        let _ = t.write(100000)
+        let list = remains.reader.SignList.new(t.grid.size, script)
+        let line = ""
+        for q in 0..11u64 {
+            t.go(q.to_f32() * 500.0)
+            let m = remains.reader.mark(t, list.read(t))
+            line.push("${m.right},${m.wrong},${m.lost} ")
+        }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+}
